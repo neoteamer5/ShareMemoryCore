@@ -421,15 +421,77 @@ new: { head = 100, tail = 201 }
 
 Packing does **not** inherently make CAS faster and does **not** inherently double the CAS contention window.
 
-With separate positions:
+With separate positions, producer and consumer state is **not independent**. A bounded producer normally reads both positions to determine whether space is available:
 
-```text
-Producers  ---> tail atomic
+```cpp
+auto h = head.load();
+auto t = tail.load();
 
-Consumers  ---> head atomic
+if (t - h >= Capacity)
+    return false;
+
+// Reserve a producer position.
+CAS(tail, t, t + 1);
 ```
 
-Producer CAS operations primarily contend with other producers, while consumer CAS operations primarily contend with other consumers.
+Likewise, a consumer normally reads both positions to determine whether data is available:
+
+```cpp
+auto h = head.load();
+auto t = tail.load();
+
+if (h == t)
+    return false;
+
+// Reserve a consumer position.
+CAS(head, h, h + 1);
+```
+
+The access pattern is therefore more accurately described as:
+
+```text
+Producer:
+    reads head  <----- written by consumers
+    reads tail
+    CAS/writes tail
+
+Consumer:
+    reads tail  <----- written by producers
+    reads head
+    CAS/writes head
+```
+
+Consumer updates to `head` directly affect the producer's `(tail - head)` occupancy/full check, and producer updates to `tail` directly affect the consumer's empty/data-available check. There is therefore always **logical cross-side dependency**.
+
+However, with separate atomic positions, the producer's reservation CAS modifies only `tail`, while the consumer's reservation CAS modifies only `head`. A consumer changing `head` does not directly invalidate a producer CAS on `tail`, and a producer changing `tail` does not directly invalidate a consumer CAS on `head`.
+
+Conceptually:
+
+```text
+             logical dependency
+        +---------------------------+
+        |                           |
+Producer                           Consumer
+ reads head <------------------- writes head
+ writes/CAS tail ---------------> reads tail
+
+CAS contention domains:
+    producers  ---> tail atomic
+    consumers  ---> head atomic
+```
+
+This distinction is important:
+
+```text
+Logical occupancy dependency:
+    YES
+
+Cross-side reads:
+    YES
+
+Producer/consumer CAS invalidation:
+    NO, when head and tail are separate atomics
+```
 
 With packed state:
 
@@ -451,14 +513,29 @@ This can increase:
 
 The primary change is the **number of operations competing for the same atomic**, not necessarily the duration of the CAS contention window.
 
+Even with separate atomics, physical layout matters. If `head` and `tail` share the same CPU cache line, consumer writes to `head` can still interfere with producer accesses to `tail` through cache-coherence traffic (false sharing). The queue should therefore place independently written positions on separate cache lines where appropriate:
+
+```text
+Cache line A:
+    tail
+
+Cache line B:
+    head
+```
+
+This reduces cache-line interference, but it does not remove the logical dependency: producers still read `head`, and consumers still read `tail`.
+
 | Property | Separate head/tail | Packed head/tail |
 | --- | --- | --- |
 | Atomic state variables | 2 | 1 |
+| Logical occupancy dependency | Yes | Yes |
+| Cross-side position reads | Yes | Yes |
 | Consistent head/tail snapshot | Not inherently | Yes |
 | Atomic update of both positions | No | Yes |
-| Producer/producer contention | Yes | Yes |
-| Consumer/consumer contention | Yes | Yes |
-| Producer/consumer CAS contention | No, when positions are independent | Yes |
+| Producer/producer CAS contention | Yes | Yes |
+| Consumer/consumer CAS contention | Yes | Yes |
+| Producer/consumer CAS invalidation | No | Yes |
+| Cache-line interference | Avoidable by separating head/tail cache lines | Inherent for the packed state |
 | High-contention scalability | Generally better | Potentially worse |
 | State-transition model | More distributed | Simpler |
 | Per-slot publication/state still required | Yes | Yes |
