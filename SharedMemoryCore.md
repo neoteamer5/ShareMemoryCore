@@ -238,6 +238,165 @@ MPMC
 
 Handles flow through queues while objects remain stationary.
 
+### Queue Concurrency Models
+
+The queue implementation should use the minimum synchronization required by its concurrency model.
+
+| Queue | Producers | Consumers | Initial implementation |
+| --- | ---: | ---: | --- |
+| SPSC | 1 | 1 | Separate producer `tail` and consumer `head` |
+| MPSC | Many | 1 | Atomic producer reservation; separate consumer position |
+| MPMC | Many | Many | Separate enqueue/dequeue positions with per-slot sequence/state |
+
+SPSC should remain intentionally simple: the producer owns `tail` and the consumer owns `head`. MPSC adds producer-side contention and therefore requires atomic reservation. MPMC adds contention on both sides and requires careful slot publication and reuse tracking.
+
+### Experimental Packed Head/Tail Design
+
+A possible alternative for MPMC is to pack `head` and `tail` into a single 64-bit atomic state:
+
+```text
+63                    32 31                     0
++-----------------------+------------------------+
+|        head           |         tail           |
++-----------------------+------------------------+
+             std::atomic<uint64_t>
+```
+
+This allows one CAS to validate and transition a complete queue-position snapshot:
+
+```text
+old: { head = 100, tail = 200 }
+                 |
+                 | CAS
+                 v
+new: { head = 100, tail = 201 }
+```
+
+#### Potential advantages
+
+- One authoritative atomic queue-position state.
+- Consistent atomic snapshots of `head` and `tail`.
+- Ability to atomically change both positions when an algorithm requires it.
+- Simpler state-transition reasoning for some queue algorithms.
+- Compact metadata representation.
+
+#### Performance trade-off
+
+Packing does **not** inherently make CAS faster and does **not** inherently double the CAS contention window.
+
+With separate positions:
+
+```text
+Producers  ---> tail atomic
+
+Consumers  ---> head atomic
+```
+
+Producer CAS operations primarily contend with other producers, while consumer CAS operations primarily contend with other consumers.
+
+With packed state:
+
+```text
+Producer ----\
+Producer -----\
+Consumer ------> { head, tail } atomic
+Consumer -----/
+```
+
+Both producers and consumers modify the same atomic word. A producer changing only `tail` can therefore invalidate a consumer CAS that intended to change only `head`, and vice versa.
+
+This can increase:
+
+- CAS retries
+- cache-line bouncing
+- inter-core coherence traffic
+- contention as producer/consumer counts increase
+
+The primary change is the **number of operations competing for the same atomic**, not necessarily the duration of the CAS contention window.
+
+| Property | Separate head/tail | Packed head/tail |
+| --- | --- | --- |
+| Atomic state variables | 2 | 1 |
+| Consistent head/tail snapshot | Not inherently | Yes |
+| Atomic update of both positions | No | Yes |
+| Producer/producer contention | Yes | Yes |
+| Consumer/consumer contention | Yes | Yes |
+| Producer/consumer CAS contention | No, when positions are independent | Yes |
+| High-contention scalability | Generally better | Potentially worse |
+| State-transition model | More distributed | Simpler |
+| Per-slot publication/state still required | Yes | Yes |
+
+#### Packing does not solve slot publication
+
+Queue-position reservation and slot publication are separate problems.
+
+For example:
+
+```text
+Producer A:
+    reserves slot 100
+    gets descheduled
+
+Producer B:
+    reserves slot 101
+    writes and publishes slot 101
+```
+
+The queue can temporarily contain:
+
+```text
+slot 100 = reserved, not ready
+slot 101 = ready
+```
+
+A packed `head/tail` value cannot by itself tell the consumer whether slot 100 has been fully published. MPSC/MPMC implementations may therefore still require per-slot sequence/state information.
+
+Conceptually:
+
+```text
+                 Queue
+                   |
+          +--------+--------+
+          |                 |
+      Reservation       Publication/reuse
+          |                 |
+     head / tail        slot sequence/state
+```
+
+#### Project decision
+
+The packed head/tail approach will **not be implemented in the early phases** of `shared-memory-core`.
+
+The first implementations will favor conventional, independently owned queue positions:
+
+- SPSC: separate producer `tail` and consumer `head`.
+- MPSC: atomic producer reservation with a separately managed consumer position.
+- MPMC: separate enqueue/dequeue positions plus per-slot sequence/state.
+
+This gives the project a simpler correctness baseline, lower producer/consumer CAS interference, and a meaningful reference implementation for later benchmarking.
+
+The packed 64-bit design remains an **experimental future alternative**, especially for MPMC. It should only be adopted after measurement demonstrates an advantage for a target workload.
+
+A future benchmark should compare separate and packed implementations across workloads such as:
+
+```text
+1 producer / 1 consumer
+2 producers / 1 consumer
+4 producers / 2 consumers
+8 producers / 4 consumers
+8 producers / 8 consumers
+```
+
+Measurements should include:
+
+- throughput
+- enqueue/dequeue latency
+- CAS retries per successful operation
+- CPU utilization
+- cache misses
+- cache-line/coherence traffic
+- full/empty behavior under contention
+
 ---
 
 # Notification Architecture
@@ -369,38 +528,73 @@ orderPool.release(handle);
 
 # Roadmap
 
-## Phase 1
+## Phase 1 — Shared Memory Foundation
 
 - Shared memory abstraction
+- OS-independent shared-memory API
+- Fixed region layout and initialization
+
+## Phase 2 — Fixed Object Pools
+
 - Order pool
 - Quote pool
-- Handle implementation
 - Free lists
-- SPSC queue
+- Deterministic object allocation and release
 
-## Phase 2
+## Phase 3 — Handles and Safe Reuse
 
-- MPSC queue
-- MPMC queue
+- Handle implementation
+- Generation counters
+- Stale-handle detection
+- Pool/type validation
+
+## Phase 4 — SPSC Queue
+
+- Fixed-size lock-free SPSC ring buffer
+- Handle transport
+- Cache-aware head/tail layout
+- Unit and stress tests
+
+## Phase 5 — MPSC Queue
+
+- Multiple-producer atomic reservation
+- Per-slot publication/state as required
+- Contention and ordering tests
+
+## Phase 6 — MPMC Queue
+
+- Conventional separate enqueue/dequeue positions
+- Per-slot sequence/state
+- Wraparound and reuse testing
+- Multi-producer/multi-consumer stress tests
+
+## Phase 7 — Notification Backends
+
 - Linux eventfd backend
 - Windows event backend
+- QNX pulse/event backend
+- VxWorks event/semaphore backend
 
-## Phase 3
+## Phase 8 — Reliability and Performance
 
-- QNX pulse backend
-- VxWorks event backend
 - Crash recovery support
-- Generation counters
+- Cross-process stress testing
+- Latency and throughput benchmarks
+- CAS retry instrumentation
+- Cache/coherence profiling
 
-## Phase 4
+## Phase 9 — Experimental Queue Alternatives
+
+- Packed 64-bit `{head, tail}` MPMC prototype
+- Benchmark packed vs. separate queue positions
+- Adopt packed design only if target workloads demonstrate a meaningful benefit
+
+## Phase 10 — Hardware / Hypervisor Extensions
 
 - Hypervisor guest support
 - Mailbox notification backend
 - ARM SGI/IPI backend
 - Hardware interrupt backend
-
-## Phase 5
-
 - Bare-metal ARM support
 - FPGA notification backend
 - Differential timer experiments
