@@ -214,6 +214,143 @@ Benefits:
 
 ---
 
+## Pool / Type Validation
+
+Handles must be validated before they are resolved to objects in shared memory. This prevents a handle created for one pool from being accidentally used with another pool and protects against stale, corrupted, or otherwise invalid handles.
+
+For example:
+
+```cpp
+OrderPool
+QuotePool
+```
+
+If a handle contains only an index and generation, both pools may legitimately contain the same slot index. Accidentally passing an order handle to the quote pool could therefore resolve to an unrelated object.
+
+A safer runtime handle includes pool/type identity:
+
+```cpp
+enum class PoolId : uint16_t
+{
+    Order = 1,
+    Quote = 2
+};
+
+struct Handle
+{
+    uint32_t index;
+    uint16_t generation;
+    PoolId   pool;
+};
+```
+
+A pool validates the handle before returning the object:
+
+```cpp
+Order* OrderPool::get(const Handle& h)
+{
+    if (h.pool != PoolId::Order)
+        return nullptr;
+
+    if (h.index >= Capacity)
+        return nullptr;
+
+    Slot& slot = slots_[h.index];
+
+    if (slot.generation != h.generation)
+        return nullptr;
+
+    if (slot.state == SlotState::Free)
+        return nullptr;
+
+    return &slot.object;
+}
+```
+
+The validation path is:
+
+```text
+Handle
+  |
+  +-- pool/type correct?
+  +-- index in range?
+  +-- generation matches?
+  +-- slot currently valid/allocated?
+  |
+  v
+Object
+```
+
+At minimum:
+
+| Validation | Protects against |
+| --- | --- |
+| Pool/type ID | Using an Order handle with `QuotePool`, or vice versa |
+| Index range | Corrupted or invalid handles |
+| Generation | Stale handles after a slot has been released and reused |
+| Slot state | Accessing a free or otherwise invalid object |
+
+A slot may maintain explicit lifecycle state:
+
+```cpp
+enum class SlotState : uint8_t
+{
+    Free,
+    Allocated,
+    Published,
+    Consuming
+};
+```
+
+### Typed Handles
+
+The C++ API should also prevent cross-type mistakes at compile time where possible:
+
+```cpp
+template<typename T>
+struct Handle
+{
+    uint32_t index;
+    uint16_t generation;
+    uint16_t poolId;
+};
+
+using OrderHandle = Handle<Order>;
+using QuoteHandle = Handle<Quote>;
+```
+
+This allows:
+
+```cpp
+orderPool.get(orderHandle);
+quotePool.get(quoteHandle);
+```
+
+while:
+
+```cpp
+quotePool.get(orderHandle);
+```
+
+can be rejected at compile time.
+
+The preferred design therefore provides two layers of protection:
+
+```text
+Compile time
+    +-- Handle<Order> vs Handle<Quote>
+
+Runtime
+    +-- pool/type ID
+    +-- index range
+    +-- generation
+    +-- slot state
+```
+
+Typed handles keep the public API safe and convenient, while runtime validation remains necessary because handles are stored in shared memory and may pass through generic queues or be affected by stale/corrupted shared-memory state.
+
+---
+
 ## Free Lists
 
 Released objects are immediately reusable.
@@ -544,9 +681,12 @@ orderPool.release(handle);
 ## Phase 3 — Handles and Safe Reuse
 
 - Handle implementation
+- Typed handles (`Handle<Order>`, `Handle<Quote>`)
 - Generation counters
 - Stale-handle detection
-- Pool/type validation
+- Pool/type ID validation
+- Index-range validation
+- Slot-state validation
 
 ## Phase 4 — SPSC Queue
 
